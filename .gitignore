@@ -1,0 +1,61 @@
+# Dependencias de Node.js
+node_modules/
+
+# Dependencias dentro de Cloud Functions
+functions/node_modules/
+
+# Archivos generados por Firebase
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+
+# Variables de entorno
+.env
+.env.*
+!.env.example
+
+# Credenciales y claves privadas
+*service-account*.json
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+application_default_credentials.json
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
+
+# Configuración de VS Code (opcional)
+.vscode/
+
+# Archivos de auditoria no incluidos en la entrega
+functions/audit-prod.json
+functions/audit-report.json
+functions/vulnerabilidades-detalle.txt
+
+# Artefactos regenerables de build, pruebas y despliegue
+coverage/
+dist/
+build/
+functions/lib/
+firebase-export-*/
+
+# Logs y archivos temporales
+*.log
+*.tmp
+*.temp
+
+# Cachés locales
+.npm/
+
+# Credenciales temporales de GitHub Actions
+gha-creds-*.json
+
+# Estado y planes de Terraform no pertenecientes a esta copia
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.plan
