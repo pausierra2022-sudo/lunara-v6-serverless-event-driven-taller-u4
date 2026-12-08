@@ -18,7 +18,7 @@
     "@google-cloud/storage": "^9.0.0",
     "cors": "^2.8.6",
     "csv-parser": "^3.2.1",
-    "firebase-admin": "^13.6.0",
+    "firebase-admin": "^14.5.1",
     "firebase-functions": "^7.0.0",
     "fs-extra": "^11.3.6"
   },
