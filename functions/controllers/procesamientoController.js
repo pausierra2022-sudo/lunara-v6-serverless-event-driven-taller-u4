@@ -22,6 +22,7 @@ const storage = new Storage();
  * automáticamente esta función.
  */
 async function procesarCSV(event) {
+  const inicioMs = Date.now();
 
   try {
 
@@ -39,6 +40,7 @@ async function procesarCSV(event) {
     if (!nombreArchivo) {
       logger.warn("Evento ignorado: no contiene nombre de archivo", {
         eventId: event.id,
+        duracionMs: Date.now() - inicioMs,
       });
       return;
     }
@@ -49,6 +51,7 @@ async function procesarCSV(event) {
         bucket: bucketName,
         archivo: nombreArchivo,
         eventId: event.id,
+        duracionMs: Date.now() - inicioMs,
       });
       return;
     }
@@ -67,6 +70,7 @@ async function procesarCSV(event) {
         archivo: nombreArchivo,
         bytes: Number(metadata.size),
         eventId: event.id,
+        duracionMs: Date.now() - inicioMs,
       });
       return;
     }
@@ -85,6 +89,7 @@ async function procesarCSV(event) {
         bucket: bucketName,
         archivo: nombreArchivo,
         eventId: event.id,
+        duracionMs: Date.now() - inicioMs,
       });
       return;
     }
@@ -99,6 +104,7 @@ async function procesarCSV(event) {
       productosImportados: productos.length,
       eventId: event.id,
       generacion: event.data.generation,
+      duracionMs: Date.now() - inicioMs,
     });
 
   } catch (error) {
@@ -110,6 +116,7 @@ async function procesarCSV(event) {
         eventId: event.id,
         bucket: event.data && event.data.bucket,
         archivo: event.data && event.data.name,
+        duracionMs: Date.now() - inicioMs,
       });
       return;
     }
@@ -119,6 +126,7 @@ async function procesarCSV(event) {
       eventId: event.id,
       bucket: event.data && event.data.bucket,
       archivo: event.data && event.data.name,
+      duracionMs: Date.now() - inicioMs,
     });
 
     // Propaga el error para que la plataforma pueda

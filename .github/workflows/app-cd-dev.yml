@@ -1,0 +1,484 @@
+name: Deploy Lunara Event-Driven Functions (dev)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: Successful app-ci.yml run ID for the current main commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+concurrency:
+  group: lunara-functions-dev-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy selected Cloud Functions to development
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+      DEPLOYER_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+      REGION: us-central1
+      CANDIDATE_TAG: u4-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Require configured development WIF variables
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$PROJECT_ID" || { echo "Missing dev environment variable GCP_PROJECT_ID" >&2; exit 1; }
+          test "$PROJECT_ID" = "lunara-iac-desarrollo" || { echo "GCP_PROJECT_ID must be lunara-iac-desarrollo" >&2; exit 1; }
+          test -n "$WIF_PROVIDER" || { echo "Missing dev environment variable GCP_WIF_PROVIDER" >&2; exit 1; }
+          test -n "$DEPLOYER_SERVICE_ACCOUNT" || { echo "Missing dev environment variable GCP_DEPLOYER_SERVICE_ACCOUNT" >&2; exit 1; }
+
+      - name: Verify successful CI run for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          EXPECTED_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}")"
+          jq -e \
+            --arg sha "$EXPECTED_SHA" \
+            '.status == "completed" and
+             .conclusion == "success" and
+             .head_branch == "main" and
+             .head_sha == $sha and
+             .path == ".github/workflows/app-ci.yml"' \
+            <<< "$run_json" >/dev/null || {
+              echo "The supplied run is not a successful app-ci.yml run for this main commit." >&2
+              exit 1
+            }
+
+      - name: Checkout application source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install pinned Firebase CLI
+        run: npm install --global firebase-tools@15.38.1
+
+      - name: Authenticate to Google Cloud with WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Capture and validate original 100-percent traffic targets
+        id: stable-revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in subirCSV procesarCSV obtenerProductos; do
+            service="$(gcloud run services describe "$name" --region "$REGION" --project "$PROJECT_ID" --format=json)"
+            jq -e '(.reconciling // false) == false' <<< "$service" >/dev/null || {
+              echo "$name is reconciling; refusing to snapshot an unstable traffic state." >&2
+              exit 1
+            }
+            active_count="$(jq '[.trafficStatuses[]? | select((.percent // 0) > 0)] | length' <<< "$service")"
+            test "$active_count" = "1" || {
+              echo "$name does not have a single active 100% revision; refusing to change its traffic distribution." >&2
+              exit 1
+            }
+            active_percent="$(jq -r '[.trafficStatuses[]? | select((.percent // 0) > 0)][0].percent' <<< "$service")"
+            active_full="$(jq -r '[.trafficStatuses[]? | select((.percent // 0) > 0)][0].revision' <<< "$service")"
+            revision="${active_full##*/}"
+            test "$active_percent" = "100" && test -n "$revision" || {
+              echo "$name does not have exactly 100% on a named stable revision; refusing deployment." >&2
+              exit 1
+            }
+            echo "$name=$revision" >> "$GITHUB_OUTPUT"
+            echo "$name stable revision: $revision (100% traffic)" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Recheck subirCSV stable traffic before deployment
+        shell: bash
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.subirCSV }}
+        run: |
+          set -euo pipefail
+          service="$(gcloud run services describe subirCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg stable "$STABLE_REVISION" '
+            (.reconciling // false) == false and
+            ([.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable)
+            )
+          ' <<< "$service" >/dev/null || { echo "subirCSV stable revision is no longer the sole 100% target; stopping before deployment." >&2; exit 1; }
+
+      - name: Mark subirCSV release as started
+        id: start-subircsv
+        run: echo "attempted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Pin subirCSV stable revision before deployment
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.subirCSV }}
+        run: gcloud run services update-traffic subirCSV --region "$REGION" --project "$PROJECT_ID" --to-revisions "${STABLE_REVISION}=100"
+
+      - name: Deploy subirCSV candidate revision
+        run: firebase deploy --only functions:subirCSV --project "$PROJECT_ID" --non-interactive
+
+      - name: Verify subirCSV candidate is ready while stable still serves
+        id: candidate-subircsv
+        shell: bash
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.subirCSV }}
+        run: |
+          set -euo pipefail
+          service="$(gcloud run services describe subirCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          candidate_full="$(jq -r '.latestCreatedRevision // empty' <<< "$service")"
+          candidate="${candidate_full##*/}"
+          test -n "$candidate" && test "$candidate" != "$STABLE_REVISION" || { echo "subirCSV did not create a distinct candidate revision." >&2; exit 1; }
+          revision_json="$(gcloud run revisions describe "$candidate" --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e '(.reconciling == false) and any(.conditions[]?; .type == "Ready" and .state == "CONDITION_SUCCEEDED")' <<< "$revision_json" >/dev/null || { echo "subirCSV candidate revision is not Ready." >&2; exit 1; }
+          jq -e --arg stable "$STABLE_REVISION" '
+            (.reconciling // false) == false and
+            ([.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable)
+            )
+          ' <<< "$service" >/dev/null || { echo "Firebase deployment moved traffic away from subirCSV stable; restoring stable and aborting candidate validation." >&2; exit 1; }
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "subirCSV candidate $candidate is Ready; stable $STABLE_REVISION remains at 100%." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Route candidate tag to subirCSV without changing production traffic
+        id: tag-subircsv
+        env:
+          CANDIDATE_REVISION: ${{ steps.candidate-subircsv.outputs.candidate }}
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.subirCSV }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic subirCSV --region "$REGION" --project "$PROJECT_ID" --update-tags "${CANDIDATE_TAG}=LATEST"
+          service="$(gcloud run services describe subirCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg stable "$STABLE_REVISION" --arg candidate "$CANDIDATE_REVISION" --arg tag "$CANDIDATE_TAG" '
+            (.reconciling // false) == false and
+            ([.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable) and
+            any(.trafficStatuses[]?; .tag == $tag and ((.revision | split("/") | last) == $candidate) and (.uri | type == "string" and length > 0))
+            )
+          ' <<< "$service" >/dev/null || { echo "Could not tag the subirCSV candidate while preserving stable 100% traffic." >&2; exit 1; }
+          uri="$(jq -r --arg tag "$CANDIDATE_TAG" '[.trafficStatuses[]? | select(.tag == $tag) | .uri] | first // empty' <<< "$service")"
+          echo "url=$uri" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test subirCSV authentication boundary
+        id: smoke-subircsv
+        shell: bash
+        env:
+          FUNCTION_URL: ${{ steps.tag-subircsv.outputs.url }}
+        run: |
+          set -euo pipefail
+          result="$(curl --silent --show-error --connect-timeout 5 --max-time 15 \
+            --output /dev/null --write-out '%{http_code} %{time_total}' \
+            --request POST --header 'Content-Type: text/csv' --data-binary '' "$FUNCTION_URL")"
+          status="${result%% *}"
+          latency="${result#* }"
+          echo "Unauthenticated POST: HTTP $status; probe latency ${latency}s (auth-boundary probe, not availability SLI)."
+          case "$status" in
+            401|403) ;;
+            *) echo "Expected subirCSV to deny unauthenticated invocation; received HTTP $status." >&2; exit 1 ;;
+          esac
+
+      - name: Promote subirCSV candidate and verify traffic cutover
+        env:
+          CANDIDATE_REVISION: ${{ steps.candidate-subircsv.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic subirCSV --region "$REGION" --project "$PROJECT_ID" --to-revisions "${CANDIDATE_REVISION}=100"
+          service="$(gcloud run services describe subirCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg candidate "$CANDIDATE_REVISION" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $candidate)
+          ' <<< "$service" >/dev/null || { echo "subirCSV traffic did not cut over to the validated candidate." >&2; exit 1; }
+          echo "subirCSV traffic cut over to $CANDIDATE_REVISION at 100%." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove subirCSV candidate tag after promotion
+        env:
+          CANDIDATE_REVISION: ${{ steps.candidate-subircsv.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic subirCSV --region "$REGION" --project "$PROJECT_ID" --remove-tags "$CANDIDATE_TAG"
+          service="$(gcloud run services describe subirCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg candidate "$CANDIDATE_REVISION" --arg tag "$CANDIDATE_TAG" '
+            ([.trafficStatuses[]? | select((.percent // 0) > 0)] | length) == 1 and
+            ([.trafficStatuses[]? | select((.percent // 0) > 0)][0].percent == 100) and
+            (([.trafficStatuses[]? | select((.percent // 0) > 0)][0].revision | split("/") | last) == $candidate) and
+            ([.trafficStatuses[]? | select(.tag == $tag)] | length) == 0
+          ' <<< "$service" >/dev/null || { echo "subirCSV post-promotion traffic/tag state did not verify." >&2; exit 1; }
+
+      - name: Recheck procesarCSV stable traffic before deployment
+        shell: bash
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.procesarCSV }}
+        run: |
+          set -euo pipefail
+          service="$(gcloud run services describe procesarCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg stable "$STABLE_REVISION" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable)
+          ' <<< "$service" >/dev/null || { echo "procesarCSV stable revision is no longer the sole 100% target; stopping before deployment." >&2; exit 1; }
+
+      - name: Mark procesarCSV release as started
+        id: start-procesarcsv
+        run: echo "attempted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Pin procesarCSV stable revision before deployment
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.procesarCSV }}
+        run: gcloud run services update-traffic procesarCSV --region "$REGION" --project "$PROJECT_ID" --to-revisions "${STABLE_REVISION}=100"
+
+      - name: Deploy procesarCSV revision
+        run: firebase deploy --only functions:procesarCSV --project "$PROJECT_ID" --non-interactive
+
+      - name: Verify procesarCSV revision and Eventarc configuration
+        id: candidate-procesarcsv
+        shell: bash
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.procesarCSV }}
+        run: |
+          set -euo pipefail
+          service="$(gcloud run services describe procesarCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          candidate_full="$(jq -r '.latestCreatedRevision // empty' <<< "$service")"
+          candidate="${candidate_full##*/}"
+          test -n "$candidate" && test "$candidate" != "$STABLE_REVISION" || { echo "procesarCSV did not create a distinct candidate revision." >&2; exit 1; }
+          revision_json="$(gcloud run revisions describe "$candidate" --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e '(.reconciling == false) and any(.conditions[]?; .type == "Ready" and .state == "CONDITION_SUCCEEDED")' <<< "$revision_json" >/dev/null || { echo "procesarCSV candidate revision is not Ready." >&2; exit 1; }
+          jq -e --arg stable "$STABLE_REVISION" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable)
+          ' <<< "$service" >/dev/null || { echo "Firebase deployment moved traffic away from procesarCSV stable; aborting before promotion." >&2; exit 1; }
+
+          function_config="$(gcloud functions describe procesarCSV --gen2 --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e '
+            .state == "ACTIVE" and
+            .eventTrigger.eventType == "google.cloud.storage.object.v1.finalized" and
+            (.eventTrigger.trigger | type == "string" and length > 0) and
+            any(.eventTrigger.eventFilters[]?; .attribute == "bucket" and .value == "lunara-iac-desarrollo-csv-548871935790")
+          ' <<< "$function_config" >/dev/null || {
+            echo "procesarCSV is not ACTIVE or its Storage finalized trigger/bucket does not match the expected configuration." >&2
+            exit 1
+          }
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "procesarCSV candidate $candidate is Ready; stable $STABLE_REVISION remains at 100%; Eventarc configuration is ACTIVE." >> "$GITHUB_STEP_SUMMARY"
+          echo "No synthetic event was sent; this check does not prove end-to-end processing." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote procesarCSV candidate and verify traffic cutover
+        env:
+          CANDIDATE_REVISION: ${{ steps.candidate-procesarcsv.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic procesarCSV --region "$REGION" --project "$PROJECT_ID" --to-revisions "${CANDIDATE_REVISION}=100"
+          service="$(gcloud run services describe procesarCSV --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg candidate "$CANDIDATE_REVISION" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $candidate)
+          ' <<< "$service" >/dev/null || { echo "procesarCSV traffic did not cut over to the validated candidate." >&2; exit 1; }
+          echo "procesarCSV traffic cut over to $CANDIDATE_REVISION at 100%." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Recheck obtenerProductos stable traffic before deployment
+        shell: bash
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.obtenerProductos }}
+        run: |
+          set -euo pipefail
+          service="$(gcloud run services describe obtenerProductos --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg stable "$STABLE_REVISION" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable)
+          ' <<< "$service" >/dev/null || { echo "obtenerProductos stable revision is no longer the sole 100% target; stopping before deployment." >&2; exit 1; }
+
+      - name: Mark obtenerProductos release as started
+        id: start-obtenerproductos
+        run: echo "attempted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Pin obtenerProductos stable revision before deployment
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.obtenerProductos }}
+        run: gcloud run services update-traffic obtenerProductos --region "$REGION" --project "$PROJECT_ID" --to-revisions "${STABLE_REVISION}=100"
+
+      - name: Deploy obtenerProductos revision
+        run: firebase deploy --only functions:obtenerProductos --project "$PROJECT_ID" --non-interactive
+
+      - name: Verify obtenerProductos revision is ready and serving
+        id: candidate-obtenerproductos
+        shell: bash
+        env:
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.obtenerProductos }}
+        run: |
+          set -euo pipefail
+          service="$(gcloud run services describe obtenerProductos --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          candidate_full="$(jq -r '.latestCreatedRevision // empty' <<< "$service")"
+          candidate="${candidate_full##*/}"
+          test -n "$candidate" && test "$candidate" != "$STABLE_REVISION" || { echo "obtenerProductos did not create a distinct candidate revision." >&2; exit 1; }
+          revision_json="$(gcloud run revisions describe "$candidate" --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e '(.reconciling == false) and any(.conditions[]?; .type == "Ready" and .state == "CONDITION_SUCCEEDED")' <<< "$revision_json" >/dev/null || { echo "obtenerProductos candidate revision is not Ready." >&2; exit 1; }
+          jq -e --arg stable "$STABLE_REVISION" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable)
+          ' <<< "$service" >/dev/null || { echo "Firebase deployment moved traffic away from obtenerProductos stable; aborting before promotion." >&2; exit 1; }
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "obtenerProductos candidate $candidate is Ready; stable $STABLE_REVISION remains at 100%." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Route candidate tag to obtenerProductos without changing production traffic
+        id: tag-obtenerproductos
+        env:
+          CANDIDATE_REVISION: ${{ steps.candidate-obtenerproductos.outputs.candidate }}
+          STABLE_REVISION: ${{ steps.stable-revisions.outputs.obtenerProductos }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic obtenerProductos --region "$REGION" --project "$PROJECT_ID" --update-tags "${CANDIDATE_TAG}=LATEST"
+          service="$(gcloud run services describe obtenerProductos --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg stable "$STABLE_REVISION" --arg candidate "$CANDIDATE_REVISION" --arg tag "$CANDIDATE_TAG" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $stable) and
+            any(.trafficStatuses[]?; .tag == $tag and ((.revision | split("/") | last) == $candidate) and (.uri | type == "string" and length > 0))
+          ' <<< "$service" >/dev/null || { echo "Could not tag the obtenerProductos candidate while preserving stable 100% traffic." >&2; exit 1; }
+          uri="$(jq -r --arg tag "$CANDIDATE_TAG" '[.trafficStatuses[]? | select(.tag == $tag) | .uri] | first // empty' <<< "$service")"
+          echo "url=$uri" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test obtenerProductos candidate availability, HTTP errors, and latency
+        env:
+          FUNCTION_URL: ${{ steps.tag-obtenerproductos.outputs.url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          successes=0
+          server_errors=0
+          latencies=()
+          for probe in {1..10}; do
+            result="$(curl --silent --show-error --connect-timeout 5 --max-time 15 \
+              --output response.json --write-out '%{http_code} %{time_total}' "$FUNCTION_URL")"
+            status="${result%% *}"
+            latency="${result#* }"
+            if [[ "$status" =~ ^5[0-9][0-9]$ ]]; then server_errors=$((server_errors + 1)); fi
+            if [[ "$status" != "200" ]] || ! jq -e 'type == "array"' response.json >/dev/null; then
+              echo "Probe $probe failed: HTTP $status; latency ${latency}s; 5xx=$server_errors/10." >&2
+              exit 1
+            fi
+            successes=$((successes + 1))
+            latencies+=("$latency")
+          done
+          p95="$(printf '%s\n' "${latencies[@]}" | sort -n | awk 'NR == 10 { print; exit }')"
+          availability="$(awk -v ok="$successes" 'BEGIN { printf "%.1f", ok * 100 / 10 }')"
+          echo "obtenerProductos probes: availability=${availability}%; HTTP 5xx=${server_errors}/10; probe p95=${p95}s (10 samples)." | tee -a "$GITHUB_STEP_SUMMARY"
+          awk -v latency="$p95" 'BEGIN { exit !(latency <= 1.5) }' || {
+            echo "Probe p95 exceeds the 1.5s release threshold." >&2
+            exit 1
+          }
+
+      - name: Promote obtenerProductos candidate and verify traffic cutover
+        env:
+          CANDIDATE_REVISION: ${{ steps.candidate-obtenerproductos.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic obtenerProductos --region "$REGION" --project "$PROJECT_ID" --to-revisions "${CANDIDATE_REVISION}=100"
+          service="$(gcloud run services describe obtenerProductos --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg candidate "$CANDIDATE_REVISION" '
+            [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+            ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $candidate)
+          ' <<< "$service" >/dev/null || { echo "obtenerProductos traffic did not cut over to the validated candidate." >&2; exit 1; }
+          echo "obtenerProductos traffic cut over to $CANDIDATE_REVISION at 100%." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove obtenerProductos candidate tag after promotion
+        env:
+          CANDIDATE_REVISION: ${{ steps.candidate-obtenerproductos.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic obtenerProductos --region "$REGION" --project "$PROJECT_ID" --remove-tags "$CANDIDATE_TAG"
+          service="$(gcloud run services describe obtenerProductos --region "$REGION" --project "$PROJECT_ID" --format=json)"
+          jq -e --arg candidate "$CANDIDATE_REVISION" --arg tag "$CANDIDATE_TAG" '
+            ([.trafficStatuses[]? | select((.percent // 0) > 0)] | length) == 1 and
+            ([.trafficStatuses[]? | select((.percent // 0) > 0)][0].percent == 100) and
+            (([.trafficStatuses[]? | select((.percent // 0) > 0)][0].revision | split("/") | last) == $candidate) and
+            ([.trafficStatuses[]? | select(.tag == $tag)] | length) == 0
+          ' <<< "$service" >/dev/null || { echo "obtenerProductos post-promotion traffic/tag state did not verify." >&2; exit 1; }
+
+      - name: Restore attempted functions on workflow failure
+        if: failure() && steps.stable-revisions.outcome == 'success'
+        shell: bash
+        env:
+          STABLE_SUBIR_CSV: ${{ steps.stable-revisions.outputs.subirCSV }}
+          STABLE_PROCESAR_CSV: ${{ steps.stable-revisions.outputs.procesarCSV }}
+          STABLE_OBTENER_PRODUCTOS: ${{ steps.stable-revisions.outputs.obtenerProductos }}
+          ATTEMPTED_SUBIR_CSV: ${{ steps.start-subircsv.outputs.attempted }}
+          ATTEMPTED_PROCESAR_CSV: ${{ steps.start-procesarcsv.outputs.attempted }}
+          ATTEMPTED_OBTENER_PRODUCTOS: ${{ steps.start-obtenerproductos.outputs.attempted }}
+        run: |
+          set -uo pipefail
+          rollback_failed=0
+          for pair in \
+            "subirCSV|$ATTEMPTED_SUBIR_CSV|$STABLE_SUBIR_CSV" \
+            "procesarCSV|$ATTEMPTED_PROCESAR_CSV|$STABLE_PROCESAR_CSV" \
+            "obtenerProductos|$ATTEMPTED_OBTENER_PRODUCTOS|$STABLE_OBTENER_PRODUCTOS"; do
+            name="${pair%%|*}"
+            remainder="${pair#*|}"
+            attempted="${remainder%%|*}"
+            revision="${remainder#*|}"
+            if [[ "$attempted" != "true" ]]; then
+              echo "Rollback skipped for $name: this workflow had not started its update." >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            test -n "$revision" || { echo "Missing saved revision for $name" >&2; exit 1; }
+            if ! gcloud run services update-traffic "$name" \
+              --region "$REGION" \
+              --project "$PROJECT_ID" \
+              --to-revisions "${revision}=100"; then
+              echo "Could not restore $name to $revision." >&2
+              rollback_failed=1
+              continue
+            fi
+            service="$(gcloud run services describe "$name" --region "$REGION" --project "$PROJECT_ID" --format=json)" || {
+              echo "Could not inspect $name after restoring its stable revision." >&2
+              rollback_failed=1
+              continue
+            }
+            if jq -e --arg tag "$CANDIDATE_TAG" 'any(.trafficStatuses[]?; .tag == $tag)' <<< "$service" >/dev/null; then
+              if ! gcloud run services update-traffic "$name" --region "$REGION" --project "$PROJECT_ID" --remove-tags "$CANDIDATE_TAG"; then
+                echo "Could not remove candidate tag for $name." >&2
+                rollback_failed=1
+                continue
+              fi
+            fi
+            restored_ok=0
+            for attempt in {1..12}; do
+              if restored="$(gcloud run services describe "$name" --region "$REGION" --project "$PROJECT_ID" --format=json)" && \
+                jq -e --arg revision "$revision" '
+                  [.trafficStatuses[]? | select((.percent // 0) > 0)] as $active |
+                  ($active | length) == 1 and $active[0].percent == 100 and (($active[0].revision | split("/") | last) == $revision)
+                ' <<< "$restored" >/dev/null; then
+                restored_ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [[ "$restored_ok" -eq 1 ]]; then
+              echo "Rollback verified: $name traffic is 100% on $revision; candidate tag removed if present." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Rollback verification failed for $name after 60 seconds; inspect Cloud Run traffic immediately." >&2
+              rollback_failed=1
+            fi
+          done
+          exit "$rollback_failed"

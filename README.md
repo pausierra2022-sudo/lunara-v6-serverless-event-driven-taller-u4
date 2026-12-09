@@ -1,270 +1,63 @@
-# Lunara Serverless
+# Lunara Serverless Event-Driven — Taller U4
 
-> **Aplicación web Serverless desarrollada con Firebase Cloud Functions, Firebase Firestore y Firebase Hosting.**
+Esta copia de trabajo corresponde al **backend Event-Driven** de Lunara. El objetivo es recibir CSV por HTTP, almacenarlos en Cloud Storage, procesarlos mediante eventos Eventarc y persistir productos en Cloud Firestore. Las pruebas funcionales de API se realizan con Postman.
 
-**Aplicación desplegada:**  
-https://lunara-serverless.web.app
+**Contexto académico:** Taller de la Unidad 4 — Automatización, despliegue continuo, escalabilidad, resiliencia y DevSecOps. **Autora:** Paula Marcela Sierra Gaber, Maestría en Arquitectura de Software, Politécnico Grancolombiano.
 
-**Repositorio:**  
-https://github.com/pausierra2022-sudo/lunara-serverless
+Firebase Hosting y los artefactos heredados de interfaz no pertenecen al alcance de este backend ni al pipeline de esta entrega. El workflow de CD publica exclusivamente Cloud Functions. La infraestructura y sus recursos base continúan bajo gestión del repositorio independiente `lunara-infraestructura`.
 
-Abstract:
+**Repositorios independientes:** `lunara-v6-serverless-event-driven-taller-u4` contiene la aplicación backend y su CI/CD; `lunara-infraestructura` contiene Terraform y la administración de recursos cloud. Este proyecto no incluye ni reemplaza el pipeline IaC. La documentación o código del repositorio IaC no se modifica desde esta copia.
 
-Aplicación web desarrollada bajo una arquitectura **Serverless** utilizando **Firebase Cloud Functions**, **Firebase Firestore** y **Firebase Hosting**. El proyecto implementa un flujo completo de integración de datos desde un archivo CSV hasta una aplicación web desplegada en la nube.
+## Arquitectura y flujo
 
----
-
-# Descripción del proyecto
-
-Lunara Serverless es una aplicación web desarrollada como evidencia práctica para la asignatura de Computación Serverless. El proyecto implementa un flujo completo de integración de datos utilizando servicios administrados de Firebase.
-
-La solución inicia con un conjunto de datos en formato CSV que contiene el catálogo de productos de Lunara. Dicho archivo es procesado mediante una función serverless desarrollada con Firebase Cloud Functions, la cual carga la información en Firebase Firestore.
-
-Posteriormente, otra función serverless expone los datos mediante una API HTTP consumida por el frontend desarrollado en HTML, CSS y JavaScript.
-
-La aplicación fue desplegada utilizando Firebase Hosting, permitiendo acceder al catálogo desde Internet sin necesidad de administrar servidores, cumpliendo así con los principios de la arquitectura Serverless.
-
----
-
-# Objetivos
-
-## Objetivo general
-
-Desarrollar una aplicación web Serverless que permita integrar un conjunto de datos en formato CSV con una base de datos en la nube, implementando funciones serverless para el procesamiento y consulta de la información, y publicando la aplicación mediante Firebase Hosting.
-
-## Objetivos específicos
-
-- Implementar una base de datos Serverless utilizando Firebase Firestore.
-- Importar un conjunto de datos en formato CSV mediante Firebase Cloud Functions.
-- Desarrollar funciones Serverless para consultar la información almacenada en Firestore.
-- Construir una aplicación web utilizando HTML, CSS y JavaScript que consuma las funciones desplegadas.
-- Publicar la aplicación utilizando Firebase Hosting.
-- Aplicar los principios de la computación Serverless eliminando la necesidad de administrar infraestructura.
-
----
-
-# Arquitectura de la solución
-
-La solución implementa una arquitectura completamente Serverless utilizando los servicios administrados de Firebase.
-
-El frontend de la aplicación se encuentra alojado en Firebase Hosting. Cuando un usuario accede al catálogo de productos, el navegador realiza solicitudes HTTP hacia Firebase Cloud Functions, las cuales actúan como capa de lógica de negocio y acceso a datos.
-
-Las funciones consultan la información almacenada en Firebase Firestore y devuelven los productos en formato JSON. Finalmente, el frontend procesa la respuesta y construye dinámicamente las tarjetas del catálogo.
-
-Adicionalmente, una función Serverless permite importar el conjunto de datos desde un archivo CSV hacia Firestore, automatizando el proceso de carga inicial de información.
-
----
-
-# Tecnologías utilizadas
-
-## Frontend
-
-- HTML5
-- CSS3
-- Bootstrap 5
-- JavaScript (ES6)
-
-## Backend Serverless
-
-- Firebase Cloud Functions
-- Node.js
-- Express.js
-
-## Base de datos
-
-- Firebase Firestore
-
-## Infraestructura Cloud
-
-- Firebase Hosting
-
-## Control de versiones
-
-- Git
-- GitHub
-
-## Formato de intercambio de datos
-
-- JSON
-
-## Dataset
-
-- Archivo CSV
-
----
-
-# Estructura del proyecto
-
-```text
-Lunara_V6_Serverless
-│
-├── frontend/
-│   ├── css/
-│   ├── img/
-│   ├── js/
-│   ├── index.html
-│   ├── catalogo.html
-│   ├── carrito.html
-│   ├── login.html
-│   ├── registro.html
-│   ├── pago.html
-│   ├── contacto.html
-│   └── nosotros.html
-│
-├── functions/
-│   ├── config/
-│   │   └── firebase.js
-│   │
-│   ├── controllers/
-│   │   └── catalogoController.js
-│   │
-│   ├── services/
-│   │   ├── csvService.js
-│   │   └── firestoreService.js
-│   │
-│   ├── dataset/
-│   │   └── productos.csv
-│   │
-│   ├── index.js
-│   ├── package.json
-│   └── package-lock.json
-│
-├── scripts/
-│   ├── generarCSV.js
-│   └── actualizarImagenes.js
-│
-├── docs/
-│   ├── arquitectura/
-│   ├── decisiones/
-│   └── evidencias/
-│
-├── firebase.json
-├── firestore.rules
-├── firestore.indexes.json
-├── package.json
-├── package-lock.json
-└── README.md
+```mermaid
+flowchart LR
+  Client[Postman / cliente API autorizado] -->|POST text/csv, autenticado| Upload[Cloud Function privada subirCSV]
+  Upload -->|guarda objeto| Bucket[(Cloud Storage CSV)]
+  Bucket -->|Object finalized / Eventarc| Process[Cloud Function procesarCSV]
+  Process -->|valida, upsert por lotes| DB[(Cloud Firestore productos)]
+  Client -->|GET| Query[Cloud Function obtenerProductos]
+  Query -->|consulta| DB
 ```
 
----
+## Componentes
 
-# Flujo de funcionamiento
+- `subirCSV`: endpoint HTTP privado; acepta CSV hasta 5 MiB y crea un objeto en el bucket de desarrollo.
+- `procesarCSV`: trigger de Cloud Storage (Eventarc/Cloud Functions Gen 2); valida el archivo, descarta objetos que no sean CSV y guarda productos con IDs deterministas en lotes de 450. Los errores transitorios se propagan para reintento; los CSV inválidos se registran y no se reintentan.
+- `obtenerProductos`: endpoint HTTP de consulta que devuelve la colección ordenada por `id` como arreglo JSON.
+- `functions/index.js` también exporta `health` e `importarCSV`; **no están incluidos en el alcance de CD U4**. `importarCSV` tiene efecto de escritura y su política de invocación debe revisarse antes de cualquier uso externo.
+- `firestore.rules` deniega acceso directo del cliente. Las Cloud Functions usan Admin SDK y dependen de IAM de su cuenta runtime.
 
-La solución implementa el siguiente flujo de procesamiento de datos:
+Configuración de desarrollo versionada: proyecto `lunara-iac-desarrollo`, región `us-central1` y bucket `lunara-iac-desarrollo-csv-548871935790`. Terraform declara Firestore, el bucket, APIs y la cuenta runtime/permisos base en el repositorio IaC independiente. La presencia de declaraciones en Terraform no certifica por sí sola el estado real de Google Cloud.
 
-1. Se dispone de un conjunto de datos en formato CSV con la información del catálogo de productos.
+## Calidad, CI/CD y seguridad
 
-2. Una función Serverless procesa el archivo CSV y registra cada producto en Firebase Firestore.
+- CI en `main`: `npm ci` desde lockfiles de raíz y Functions, chequeo de sintaxis, parseo de configuración JSON, pruebas Node y `npm audit` con nivel alto como umbral.
+- CodeQL, Dependency Review y Dependabot son workflows/configuración separados.
+- CD de desarrollo es manual, exige una ejecución CI exitosa del mismo SHA y usa GitHub OIDC/WIF con las variables del environment `dev`. El workflow despliega solo `subirCSV`, `procesarCSV` y `obtenerProductos`; no publica Hosting, Firestore Rules ni índices.
+- Los valores del proveedor WIF y la cuenta deployer, bindings IAM y reglas de protección reales del environment deben configurarse/verificarse por administradores. No se almacenan claves JSON ni `FIREBASE_TOKEN`.
+- Ambas Actions de CI/CD tienen validación formal satisfactoria mediante actionlint 1.7.12; esa comprobación es evidencia de sintaxis/estructura, no una ejecución de los workflows ni un despliegue.
+- Los orígenes CORS alojados se retiraron; el código conserva solo localhost para desarrollo de navegador. Postman no depende de CORS.
 
-3. El usuario accede a la aplicación web publicada en Firebase Hosting.
+## Validación local
 
-4. El frontend realiza una solicitud HTTP hacia Firebase Cloud Functions.
+Desde la raíz del proyecto:
 
-5. La función consulta la colección de productos almacenada en Firestore.
-
-6. La información es devuelta al navegador en formato JSON.
-
-7. El frontend genera dinámicamente las tarjetas del catálogo y permite realizar búsquedas y filtros sobre los productos.
-
----
-
-# Arquitectura de la solución
-
-```text
-                         Usuario
-                             │
-                             ▼
-        Firebase Hosting (Frontend Lunara)
-                             ⇅
-                        HTTP / JSON
-                             ⇅
-          Firebase Cloud Functions (API HTTP)
-                 obtenerProductos()
-                             ⇅
-                  Consulta de productos
-                             ⇅
-                 Firebase Firestore
-                  (Base de datos NoSQL)
-                             ▲
-                             │
-          Firebase Cloud Functions
-                importarCSV()
-            (Carga del dataset)
-                             ▲
-                             │
-                  Dataset productos.csv
+```powershell
+npm run check --prefix functions
+npm test --prefix functions
+npm audit --prefix functions --audit-level=high
+npm audit --audit-level=high
 ```
 
-# Características implementadas
+Las pruebas `node:test` verifican parsing/validación de CSV y persistencia en lotes usando dobles locales; no acreditan acceso a GCP, creación del trigger ni escrituras reales en Firestore.
 
-- Arquitectura completamente Serverless.
-- Integración de datos mediante archivo CSV.
-- Persistencia de datos en Firebase Firestore.
-- API HTTP implementada con Firebase Cloud Functions.
-- Aplicación web desarrollada con HTML, CSS y JavaScript.
-- Catálogo dinámico de productos.
-- Búsqueda por nombre.
-- Filtro por categoría.
-- Filtro por talla.
-- Filtro por precio máximo.
-- Visualización de productos mediante tarjetas.
-- Carrito de compras utilizando LocalStorage.
-- Inicio y cierre de sesión mediante almacenamiento local.
-- Despliegue público mediante Firebase Hosting.
+Última validación local de esta revisión: **11 pruebas aprobadas, 0 fallidas**. `npm audit` de raíz reportó 0 vulnerabilidades; Functions reportó **8 moderadas, 0 altas y 0 críticas**. La solución que npm propone para el grupo principal requiere una actualización major de `firebase-admin`; no se modificaron dependencias ni lockfiles en esta revisión. Estos resultados son una captura del momento de ejecución, no una garantía futura.
 
-El usuario accede a la aplicación desplegada en Firebase Hosting. El frontend realiza una solicitud HTTP a la Cloud Function obtenerProductos(), la cual consulta los productos almacenados en Firestore y devuelve la información en formato JSON para construir el catálogo de manera dinámica. Inicialmente, los datos fueron cargados desde el archivo productos.csv mediante la Cloud Function importarCSV()."
+## Taller U4
 
+La matriz consolidada de los siete puntos, decisiones de despliegue, SLI/SLO propuestos, límites de resiliencia, pendientes de IAM/observabilidad y evidencias académicas se encuentra en [docs/taller-u4/arquitectura-y-flujos.md](./docs/taller-u4/arquitectura-y-flujos.md). El procedimiento de CD y requisitos administrativos está en [docs/CI-CD-BACKEND.md](./docs/CI-CD-BACKEND.md).
 
----
+## Límites de esta entrega
 
-# Despliegue
-
-La aplicación fue publicada utilizando Firebase Hosting, mientras que la lógica del backend fue implementada mediante Firebase Cloud Functions y la persistencia de datos mediante Firebase Firestore.
-
-## Aplicación desplegada
-
-https://lunara-serverless.web.app
-
-## Plataforma Cloud
-
-Firebase
-
----
-
-# Evidencias
-
-Las evidencias del desarrollo se encuentran organizadas dentro de la carpeta:
-
-```text
-docs/
-└── evidencias/
-```
-
-Se incluyen capturas correspondientes a:
-
-- Aplicación web en funcionamiento.
-- Firebase Firestore.
-- Firebase Cloud Functions.
-- Firebase Hosting.
-- Flujo de integración del dataset.
-- Arquitectura implementada.
-
----
-
-# Autor
-
-**Paula Marcela Sierra Gaber**
-
-Maestría en Arquitectura de Software
-
-Politécnico Grancolombiano
-
-2026
-
----
-
-# Taller Unidad 4: automatización, resiliencia y DevSecOps
-
-Los cambios y límites demostrables localmente, la estrategia evaluada, los SLI/SLO propuestos y las evidencias pendientes de validación cloud están descritos en [docs/taller-u4/arquitectura-y-flujos.md](./docs/taller-u4/arquitectura-y-flujos.md).
-
-La copia incorpora validación acotada del CSV, escritura Firestore por lotes y pruebas Node.js. Los workflows de aplicación realizan CI, análisis de dependencias y CodeQL; no despliegan ni autentican contra Google Cloud. Métricas/alertas operativas, promoción gradual y rollback requieren recursos y validación en el proyecto autorizado, por lo que no se afirman como implementados.
+No se ejecutó un despliegue, Terraform, cambios IAM ni operaciones en Google Cloud/Firebase. No se midió disponibilidad, latencia ni carga real. La prueba end-to-end de Eventarc debe realizarse manualmente con CSV de prueba e IDs reservados en desarrollo porque genera escrituras en Storage y Firestore.

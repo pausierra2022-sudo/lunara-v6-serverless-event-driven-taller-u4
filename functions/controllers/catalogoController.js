@@ -15,11 +15,9 @@ const {
 
 const logger = require("firebase-functions/logger");
 
-// Orígenes publicados/documentados y servidores locales de Firebase Hosting.
+// CORS solo para pruebas de navegador locales; Postman no aplica CORS.
 const cors = require("cors")({
   origin: [
-    "https://lunara-serverless.web.app",
-    "https://lunara-iac-desarrollo.web.app",
     "http://localhost:5000",
     "http://127.0.0.1:5000",
   ],

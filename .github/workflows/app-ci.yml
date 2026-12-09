@@ -4,23 +4,31 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - "frontend/**"
       - "functions/**"
-      - "scripts/**"
+      - "package.json"
+      - "package-lock.json"
+      - "functions/package.json"
+      - "functions/package-lock.json"
       - "firebase.json"
+      - ".firebaserc"
       - "firestore.rules"
       - "firestore.indexes.json"
       - ".github/workflows/app-ci.yml"
+      - ".github/workflows/app-cd-dev.yml"
   push:
     branches: [main]
     paths:
-      - "frontend/**"
       - "functions/**"
-      - "scripts/**"
+      - "package.json"
+      - "package-lock.json"
+      - "functions/package.json"
+      - "functions/package-lock.json"
       - "firebase.json"
+      - ".firebaserc"
       - "firestore.rules"
       - "firestore.indexes.json"
       - ".github/workflows/app-ci.yml"
+      - ".github/workflows/app-cd-dev.yml"
 
 permissions:
   contents: read
@@ -35,26 +43,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: functions/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            functions/package-lock.json
 
       - name: Install locked Functions dependencies
         run: npm ci --prefix functions
+
+      - name: Validate root dependency lockfile
+        run: npm ci --ignore-scripts
 
       - name: Check Functions JavaScript syntax
         run: npm run check --prefix functions
 
       - name: Validate Firebase JSON configuration
-        run: node -e "JSON.parse(require('fs').readFileSync('firebase.json', 'utf8')); JSON.parse(require('fs').readFileSync('.firebaserc', 'utf8')); JSON.parse(require('fs').readFileSync('firestore.indexes.json', 'utf8'));"
+        run: node -e "for (const file of ['firebase.json', '.firebaserc', 'firestore.indexes.json', 'package.json', 'functions/package.json']) JSON.parse(require('fs').readFileSync(file, 'utf8'));"
 
       - name: Run Functions tests
         run: npm test --prefix functions
 
-      - name: Audit production dependencies
+      - name: Audit Functions dependencies
         run: npm audit --prefix functions --audit-level=high
+
+      - name: Audit root dependencies
+        run: npm audit --audit-level=high
