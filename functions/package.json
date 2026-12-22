@@ -15,7 +15,7 @@
   },
   "main": "index.js",
   "dependencies": {
-    "@google-cloud/storage": "^9.0.0",
+    "@google-cloud/storage": "^9.1.0",
     "cors": "^2.8.6",
     "csv-parser": "^3.2.1",
     "firebase-admin": "^13.6.0",
